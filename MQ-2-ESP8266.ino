@@ -11,8 +11,13 @@
 #define LEVEL_WARNING  500
 #define LEVEL_DANGER   700
 
+// Variables para parpadeo local
 unsigned long lastBlink = 0;
 bool blinkState = false;
+
+// Variables para control de tiempo no bloqueante
+unsigned long lastMQTTAttempt = 0;
+unsigned long lastPublish = 0;
 
 // ---------- MQTT + WiFi ----------
 const char* ssid = "localhost";
@@ -24,20 +29,25 @@ const char* mqtt_topic = "gasleak/florida/1532";
 WiFiClient espClient;
 PubSubClient client(espClient);
 
-void reconnectMQTT() {
-  while (!client.connected()) {
-    Serial.print("Conectando MQTT... ");
-    String clientId = "ESP8266-" + String(random(0xffff), HEX);
-
-    if (client.connect(clientId.c_str())) {
-      Serial.println("OK");
-    } else {
-      Serial.print("Error rc=");
-      Serial.print(client.state());
-      Serial.println(" reintento en 3s");
-      delay(3000);
+// RECONEXIÓN NO BLOQUEANTE: Se evalúa de manera asíncrona
+bool reconnectMQTTNonBlocking() {
+  if (!client.connected()) {
+    if (millis() - lastMQTTAttempt > 5000) { // Reintenta cada 5 segundos máximo
+      lastMQTTAttempt = millis();
+      Serial.print("Intentando conexión MQTT asíncrona... ");
+      String clientId = "ESP8266-" + String(random(0xffff), HEX);
+      
+      if (client.connect(clientId.c_str())) {
+        Serial.println("Conectado con éxito");
+        return true;
+      } else {
+        Serial.print("Falló, rc=");
+        Serial.println(client.state());
+      }
     }
+    return false; // No se pudo conectar pero no congeló el loop
   }
+  return true;
 }
 
 void setup() {
@@ -47,43 +57,53 @@ void setup() {
   pinMode(LED_RED, OUTPUT);
   pinMode(BUZZER, OUTPUT);
 
+  // Estado inicial seguro
   digitalWrite(LED_GREEN, HIGH);
   digitalWrite(LED_RED, LOW);
   digitalWrite(BUZZER, LOW);
 
-  delay(3000); // calentamiento inicial del MQ-2
+  // NOTA: Para producción real con el MQ2, considera omitir las lecturas 
+  // en el loop durante los primeros 30-60 segundos de encendido de la placa.
 
- // WiFi
+  // Conexión WiFi inicial
   WiFi.begin(ssid, password);
   Serial.print("Conectando WiFi");
-
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
     Serial.print(".");
   }
-
   Serial.println("\nWiFi conectado");
-  Serial.println(WiFi.localIP());
 
-  // MQTT
   client.setServer(mqtt_server, mqtt_port);
 }
 
 void loop() {
+  // ---------- RF01 y RF02: LECTURA Y FILTRADO ACUMULATIVO ----------
+  static int lecturasConsistentes = 0;
+  int lecturaCruda = analogRead(MQ2_PIN);
+  static int gasEstabilizado = 0;
 
-  // ---------- MEDICIÓN SIEMPRE ----------
-  int gas = analogRead(MQ2_PIN);
+  // Lógica de filtrado de picos: el gas debe mantenerse arriba para cambiar el estado global
+  if (lecturaCruda >= LEVEL_WARNING) {
+    lecturasConsistentes++;
+    if (lecturasConsistentes >= 5) { // Requiere 5 lecturas consecutivas altas (aprox 250ms)
+      gasEstabilizado = lecturaCruda;
+    }
+  } else {
+    lecturasConsistentes = 0;
+    gasEstabilizado = lecturaCruda; // Si baja, cae de inmediato por seguridad
+  }
 
-  Serial.print("Gas: ");
-  Serial.println(gas);
+  Serial.print("Gas Crudo: "); Serial.print(lecturaCruda);
+  Serial.print(" | Gas Filtrado: "); Serial.println(gasEstabilizado);
 
-  // ---------- LÓGICA LOCAL (CRÍTICA) ----------
-  if (gas < LEVEL_SAFE) {
+  // ---------- LÓGICA LOCAL (CRÍTICA - NUNCA SE DETIENE) ----------
+  if (gasEstabilizado < LEVEL_SAFE) {
     digitalWrite(LED_GREEN, HIGH);
     digitalWrite(LED_RED, LOW);
     digitalWrite(BUZZER, LOW);
   }
-  else if (gas < LEVEL_WARNING) {
+  else if (gasEstabilizado < LEVEL_WARNING) {
     digitalWrite(LED_GREEN, LOW);
 
     if (millis() - lastBlink > 1000) {
@@ -104,24 +124,22 @@ void loop() {
     }
   }
 
-  // ---------- MQTT (NO BLOQUEANTE) ----------
+  // ---------- MQTT ASÍNCRONO (GESTIÓN DE RED SEPARADA) ----------
   if (WiFi.status() == WL_CONNECTED) {
+    
+    // Si se conecta, ejecuta su ciclo interno, si falla no interrumpe el loop
+    if (reconnectMQTTNonBlocking()) {
+      client.loop();
 
-    if (!client.connected()) {
-      reconnectMQTT();   // intenta, pero no bloquea seguridad
-    }
+      if (millis() - lastPublish > 1000) {
+        lastPublish = millis();
 
-    client.loop();
-
-    static unsigned long lastPublish = 0;
-    if (millis() - lastPublish > 1000) {
-      lastPublish = millis();
-
-      char payload[8];
-      snprintf(payload, sizeof(payload), "%d", gas);
-      client.publish(mqtt_topic, payload);
+        char payload[8];
+        snprintf(payload, sizeof(payload), "%d", gasEstabilizado);
+        client.publish(mqtt_topic, payload);
+      }
     }
   }
 
-  delay(50); // respuesta rápida al gas
+  delay(50); // Mantiene una tasa de muestreo veloz
 }
